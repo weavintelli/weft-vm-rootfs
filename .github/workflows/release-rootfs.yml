@@ -1,0 +1,286 @@
+name: Build and Release Weft VM Rootfs
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - "rootfs.env"
+      - "scripts/**"
+      - ".github/workflows/release-rootfs.yml"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag in CalVer format (e.g. v2026.12.30); defaults to today's UTC date when publish_release is true"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Create or update a GitHub Release with all built amd64 + arm64 rootfs artifacts"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate rootfs configuration and release tag
+    runs-on: ubuntu-26.04
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      rootfs_formats: ${{ steps.meta.outputs.rootfs_formats }}
+      python_version: ${{ steps.meta.outputs.python_version }}
+      debian_image: ${{ steps.meta.outputs.debian_image }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Parse rootfs.env and validate CalVer release tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          source rootfs.env
+          : "${DEBIAN_IMAGE:?}"
+          : "${BUN_IMAGE:?}"
+          : "${UV_IMAGE:?}"
+          : "${YQ_IMAGE:?}"
+          : "${PYTHON_VERSION:?}"
+          : "${ROOTFS_FORMATS:?}"
+
+          TAG_RE='^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[0-9]+)?$'
+          RELEASE_TAG=""
+
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            if [[ ! "${RELEASE_TAG}" =~ ${TAG_RE} ]]; then
+              echo "ERROR: pushed tag '${RELEASE_TAG}' must match CalVer format vYYYY.MM.DD or vYYYY.MM.DD.N" >&2
+              exit 1
+            fi
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ -n "${INPUT_RELEASE_TAG}" ]]; then
+              if [[ ! "${INPUT_RELEASE_TAG}" =~ ${TAG_RE} ]]; then
+                echo "ERROR: input release_tag '${INPUT_RELEASE_TAG}' must match CalVer format vYYYY.MM.DD or vYYYY.MM.DD.N" >&2
+                exit 1
+              fi
+              RELEASE_TAG="${INPUT_RELEASE_TAG}"
+            elif [[ "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
+              RELEASE_TAG="v$(date -u +%Y.%m.%d)"
+            else
+              RELEASE_TAG="dev-${GITHUB_SHA:0:7}"
+            fi
+          else
+            RELEASE_TAG="pr-${GITHUB_SHA:0:7}"
+          fi
+
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "rootfs_formats=${ROOTFS_FORMATS}"
+            echo "python_version=${PYTHON_VERSION}"
+            echo "debian_image=${DEBIAN_IMAGE}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Validated release_tag=${RELEASE_TAG}, formats=${ROOTFS_FORMATS}, python=${PYTHON_VERSION}, base=${DEBIAN_IMAGE}"
+
+  build:
+    name: Build rootfs (${{ matrix.arch }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Highest-spec FREE GitHub-hosted runners for public repositories:
+          # 4 vCPU, 16 GiB RAM, 14 GiB SSD each — native builds with zero QEMU emulation.
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Check Docker Buildx and available disk space
+        run: |
+          set -euo pipefail
+          df -h
+          docker version
+          docker buildx version
+
+      - name: Build and verify rootfs (${{ matrix.arch }})
+        env:
+          PROGRESS: plain
+          UV_BUILD_INDEX_URL: ""
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build.sh scripts/pack-rootfs.sh scripts/vhd1_footer.py
+          ./scripts/build.sh \
+            --arch "${{ matrix.arch }}" \
+            --formats "${{ needs.validate.outputs.rootfs_formats }}" \
+            --out "${{ runner.temp }}/out-${{ matrix.arch }}" \
+            --release-tag "${{ needs.validate.outputs.release_tag }}" \
+            --git-commit "${{ github.sha }}" \
+            --no-cache-fp
+          df -h
+
+      - name: Upload rootfs artifacts (${{ matrix.arch }})
+        uses: actions/upload-artifact@v7
+        with:
+          name: rootfs-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out-${{ matrix.arch }}/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [validate, build]
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download amd64 artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: rootfs-amd64
+          path: dist
+
+      - name: Download arm64 artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: rootfs-arm64
+          path: dist
+
+      - name: Generate and verify unified SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          rm -f SHA256SUMS SHA256SUMS-*
+          sha256sum \
+            rootfs-amd64.erofs \
+            rootfs-amd64.erofs.vhd \
+            rootfs-amd64.manifest.json \
+            rootfs-arm64.erofs \
+            rootfs-arm64.erofs.vhd \
+            rootfs-arm64.manifest.json \
+            > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Build release notes
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          GIT_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > release-notes.md
+          import json, os, pathlib
+
+          dist = pathlib.Path("dist")
+          tag = os.environ["RELEASE_TAG"]
+          commit = os.environ["GIT_COMMIT"]
+          amd64_m = json.loads((dist / "rootfs-amd64.manifest.json").read_text(encoding="utf-8"))
+          arm64_m = json.loads((dist / "rootfs-arm64.manifest.json").read_text(encoding="utf-8"))
+          sums_text = (dist / "SHA256SUMS").read_text(encoding="utf-8").strip()
+
+          sums = {}
+          for line in sums_text.splitlines():
+              digest, name = line.split(None, 1)
+              sums[name.strip()] = digest.strip()
+
+          def fmt_mib(b: int) -> str:
+              return f"{b / (1024 * 1024):.1f} MiB ({b:,} B)"
+
+          artifact_rows = [
+              ("rootfs-arm64.erofs", "macOS Apple Silicon (`arm64`)", "LZ4HC level 9 EROFS"),
+              ("rootfs-amd64.erofs", "macOS Intel (`amd64`)", "LZ4HC level 9 EROFS"),
+              ("rootfs-arm64.erofs.vhd", "Windows ARM64 (`arm64`)", "LZ4HC EROFS + fixed VHD1 (2 MiB aligned)"),
+              ("rootfs-amd64.erofs.vhd", "Windows x64 (`amd64`)", "LZ4HC EROFS + fixed VHD1 (2 MiB aligned)"),
+          ]
+
+          rel_amd = amd64_m.get("release", {})
+          rel_arm = arm64_m.get("release", {})
+          tool_keys = ["DEBIAN", "PYTHON", "BUN", "UV", "JQ", "YQ", "GIT", "RG"]
+
+          lines = [
+              f"## Weft MicroVM Reference Rootfs (`{tag}`)",
+              "",
+              f"- **Commit**: `{commit}`",
+              "- **Base**: Debian 13 (Trixie) Slim (`glibc`, `C.UTF-8`, multi-user shared `/opt/uv/python` + lean KB document-conversion Python libraries)",
+              "- **Compression**: LZ4HC level 9 (`mkfs.erofs -zlz4hc,9 -T 0`), compatible with both macOS Kata kernels and `weft-wsl2-kernel` (`+CONFIG_EROFS_FS=y`)",
+              "",
+              "### Artifacts",
+              "",
+              "| File | Target Platform | Format | Size |",
+              "| --- | --- | --- | --- |",
+          ]
+          for fname, platform, fmt in artifact_rows:
+              size = (dist / fname).stat().st_size
+              lines.append(f"| `{fname}` | {platform} | {fmt} | {fmt_mib(size)} |")
+
+          lines += [
+              "",
+              "### Included Toolchain Versions",
+              "",
+              "| Component | `amd64` | `arm64` |",
+              "| --- | --- | --- |",
+          ]
+          for k in tool_keys:
+              lines.append(f"| `{k}` | `{rel_amd.get(k, '—')}` | `{rel_arm.get(k, '—')}` |")
+
+          lines += [
+              "",
+              "### SHA-256 Checksums (`SHA256SUMS`)",
+              "",
+              "```text",
+              sums_text,
+              "```",
+              "",
+              "### `weft` Pinning Reference (`scripts/lib/assets.ts`)",
+              "",
+              "```ts",
+              f'export const WEFT_ROOTFS_RELEASE_TAG = "{tag}";',
+              f'// arm64 erofs     : {sums["rootfs-arm64.erofs"]}',
+              f'// arm64 erofs-vhd : {sums["rootfs-arm64.erofs.vhd"]}',
+              f'// amd64 erofs     : {sums["rootfs-amd64.erofs"]}',
+              f'// amd64 erofs-vhd : {sums["rootfs-amd64.erofs.vhd"]}',
+              "```",
+          ]
+          print("\n".join(lines))
+          PY
+          cat release-notes.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          GIT_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/* --clobber
+            gh release edit "${RELEASE_TAG}" --notes-file release-notes.md
+          else
+            gh release create "${RELEASE_TAG}" \
+              dist/* \
+              --target "${GIT_COMMIT}" \
+              --title "${RELEASE_TAG}" \
+              --notes-file release-notes.md
+          fi

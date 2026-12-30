@@ -1,0 +1,8 @@
+.git/
+.github/
+out/
+.stage-*
+README.md
+LICENSE
+rootfs.env
+.DS_Store

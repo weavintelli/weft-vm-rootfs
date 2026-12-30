@@ -1,0 +1,8 @@
+out/
+.stage-*
+*.erofs
+*.vhd
+*.ext4
+SHA256SUMS*
+*.manifest.json
+.DS_Store
